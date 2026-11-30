@@ -1,17 +1,37 @@
 // @vitest-environment jsdom
-import { act } from 'react'
+import { act, useEffect, useRef } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TradingPlanPage } from './Page'
 import type { TradingPlan, TradingPlanDraft } from '@/lib/api'
+import type { IDomEditor, IEditorConfig } from '@wangeditor/editor'
 
 const mockApi = vi.hoisted(() => ({ tradingPlanCalendar: vi.fn(), tradingPlan: vi.fn(), tradingPlanDates: vi.fn(), tradingPlanScores: vi.fn(), saveTradingPlan: vi.fn(), tradingPlanQuotes: vi.fn(), tradingPlanPrices: vi.fn(), syncTradingPlan: vi.fn() }))
 const openStockPreview = vi.hoisted(() => vi.fn(() => true))
+const mockToast = vi.hoisted(() => vi.fn())
 vi.mock('@/extensions/stockPreview', () => ({ openStockPreview }))
 vi.mock('@/lib/api', () => ({ api: mockApi }))
-vi.mock('@/components/Toast', () => ({ toast: vi.fn() }))
+vi.mock('@/components/Toast', () => ({ toast: mockToast }))
+vi.mock('@wangeditor/editor-for-react', () => ({
+  Toolbar: () => <div className="w-e-toolbar" />,
+  Editor: ({ value, defaultConfig, onChange, onCreated }: { value: string; defaultConfig?: Partial<IEditorConfig>; onChange: (editor: { getHtml: () => string }) => void; onCreated: (editor: { destroy: () => void; getEditableContainer: () => HTMLDivElement }) => void }) => {
+    const ref = useRef<HTMLDivElement>(null)
+    useEffect(() => {
+      const editor = { destroy: vi.fn(), getEditableContainer: () => ref.current!, getHtml: () => ref.current?.innerHTML ?? '' }
+      onCreated(editor)
+    }, [])
+    useEffect(() => {
+      if (ref.current && ref.current.innerHTML !== value) ref.current.innerHTML = value
+    }, [value])
+    const editorApi = { getHtml: () => ref.current?.innerHTML ?? '' } as IDomEditor
+    return <div ref={ref} role="textbox" aria-multiline="true" contentEditable suppressContentEditableWarning
+      data-image-paste-limit={defaultConfig?.MENU_CONF?.uploadImage?.base64LimitSize ?? 0}
+      onPaste={event => defaultConfig?.customPaste?.(editorApi, event.nativeEvent as ClipboardEvent)}
+      onInput={event => onChange({ getHtml: () => event.currentTarget.innerHTML })} />
+  },
+}))
 vi.mock('@/components/financials/StockFinancialSearch', () => ({
   StockFinancialSearch: ({ onSelect }: { onSelect: (symbol: string, name: string) => void }) =>
     <button type="button" onClick={() => onSelect('600000.SH', '浦发银行')}>选择浦发银行</button>,
@@ -94,6 +114,13 @@ async function change(element: HTMLInputElement | HTMLSelectElement | HTMLTextAr
   })
   await flush()
 }
+async function changeRichText(element: HTMLElement, html: string) {
+  await act(async () => {
+    element.innerHTML = html
+    element.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await flush()
+}
 
 it('adds holdings once, edits stop loss and saves all three scores with the draft', async () => {
   await render()
@@ -153,18 +180,83 @@ it('saves the daily self-assessment and restores it when revisiting that date', 
     return plan
   })
   await render()
-  const summary = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="自评与总结"]')!
-  await change(summary, '计划执行偏差：追高买入。下次等待回踩确认后再操作。')
+  const summary = container.querySelector<HTMLElement>('[role="textbox"][aria-label="自评与总结"]')!
+  await changeRichText(summary, '<p>计划执行偏差：追高买入。下次等待回踩确认后再操作。</p>')
   await click(button('保存计划'))
   expect(mockApi.saveTradingPlan).toHaveBeenCalledWith('2026-11-19', expect.objectContaining({
-    self_assessment: '计划执行偏差：追高买入。下次等待回踩确认后再操作。',
+    self_assessment: '<p>计划执行偏差：追高买入。下次等待回踩确认后再操作。</p>',
   }))
 
   vi.spyOn(window, 'confirm').mockReturnValue(true)
   await selectDate('2026-11-18')
   await selectDate('2026-11-19')
-  expect(container.querySelector<HTMLTextAreaElement>('textarea[aria-label="自评与总结"]')!.value)
+  expect(container.querySelector<HTMLElement>('[role="textbox"][aria-label="自评与总结"]')!.textContent)
     .toBe('计划执行偏差：追高买入。下次等待回踩确认后再操作。')
+})
+
+it('renders the rich-text toolbar and saves formatted HTML', async () => {
+  window.localStorage.setItem('trading-plan-auto-save', 'false')
+  await render()
+  const toolbar = container.querySelector('[role="toolbar"][aria-label="自评与总结格式工具栏"]')!
+  expect(toolbar.querySelector('.w-e-toolbar')).not.toBeNull()
+
+  const editor = container.querySelector<HTMLElement>('[role="textbox"][aria-label="自评与总结"]')!
+  await changeRichText(editor, '<span style="font-size: 24px; color: #e11d48"><strong>重点</strong></span>')
+  expect(editor.textContent).toBe('重点')
+  expect(editor.querySelector('strong')?.textContent).toBe('重点')
+  expect(editor.querySelector('span')?.getAttribute('style')).toContain('font-size: 24px')
+  await click(button('保存计划'))
+  expect(mockApi.saveTradingPlan).toHaveBeenCalledWith('2026-11-19', expect.objectContaining({
+    self_assessment: expect.stringContaining('<strong>重点</strong>'),
+  }))
+})
+
+it('accepts small clipboard images and blocks oversized images with a clear message', async () => {
+  await render()
+  const editor = container.querySelector<HTMLElement>('[role="textbox"][aria-label="自评与总结"]')!
+  expect(editor.dataset.imagePasteLimit).toBe(String(2 * 1024 * 1024))
+
+  const pasteImage = async (size: number) => {
+    const file = new File([new Uint8Array(size)], 'clipboard-image.png', { type: 'image/png' })
+    const event = new Event('paste', { bubbles: true, cancelable: true })
+    Object.defineProperty(event, 'clipboardData', { value: {
+      items: [{ kind: 'file', type: 'image/png', getAsFile: () => file }], files: [file],
+    } })
+    await act(async () => editor.dispatchEvent(event))
+    return event.defaultPrevented
+  }
+
+  expect(await pasteImage(64 * 1024)).toBe(false)
+  expect(await pasteImage(2 * 1024 * 1024 + 1)).toBe(true)
+  expect(mockToast).toHaveBeenCalledWith(expect.stringContaining('粘贴图片'), 'error')
+})
+
+it('restores saved rich text after switching dates and keeps it editable', async () => {
+  window.localStorage.setItem('trading-plan-auto-save', 'false')
+  const saved = new Map<string, TradingPlan>([['2026-11-19', {
+    ...empty(), self_assessment: '<span style="font-size: 32px;">旧字号复盘</span>',
+  }]])
+  mockApi.tradingPlan.mockImplementation(async (day: string) => saved.get(day) ?? empty(day))
+  mockApi.saveTradingPlan.mockImplementation(async (day: string, draft: TradingPlanDraft) => {
+    const result = { ...empty(day), ...draft, revision: `saved-${day}` }
+    saved.set(day, result)
+    return result
+  })
+
+  await render()
+  const editor = () => container.querySelector<HTMLElement>('[role="textbox"][aria-label="自评与总结"]')!
+  expect(editor().textContent).toBe('旧字号复盘')
+  await changeRichText(editor(), '<p><span style="font-size: 18px;">保存后的新复盘</span></p>')
+  await click(button('保存计划'))
+  expect(saved.get('2026-11-19')?.self_assessment).toContain('保存后的新复盘')
+
+  vi.spyOn(window, 'confirm').mockReturnValue(true)
+  await selectDate('2026-11-18')
+  await selectDate('2026-11-19')
+  expect(editor().textContent).toBe('保存后的新复盘')
+  expect(editor().getAttribute('contenteditable')).toBe('true')
+  await changeRichText(editor(), '<p>返回后继续编辑</p>')
+  expect(editor().textContent).toBe('返回后继续编辑')
 })
 
 it('restores holding plans per date and preserves legacy stop notes until a price is entered', async () => {
@@ -259,12 +351,12 @@ it('autosaves by default, remembers the setting, and retains manual save when di
 it('waits until text editing ends before autosaving multiline text and IME input', async () => {
   window.localStorage.removeItem('trading-plan-auto-save')
   await render()
-  const summary = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="自评与总结"]')!
+  const summary = container.querySelector<HTMLElement>('[role="textbox"][aria-label="自评与总结"]')!
   await act(async () => {
     summary.focus()
     summary.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
   })
-  await change(summary, '第一行\n第二行输入中')
+  await changeRichText(summary, '第一行<br>第二行输入中')
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 600)) })
   expect(mockApi.saveTradingPlan).not.toHaveBeenCalled()
   expect(document.activeElement).toBe(summary)
@@ -281,7 +373,7 @@ it('waits until text editing ends before autosaving multiline text and IME input
   await act(async () => { next.blur() })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 600)) })
   expect(mockApi.saveTradingPlan).toHaveBeenCalledTimes(1)
-  expect(mockApi.saveTradingPlan).toHaveBeenLastCalledWith('2026-11-19', expect.objectContaining({ self_assessment: '第一行\n第二行输入中' }))
+  expect(mockApi.saveTradingPlan).toHaveBeenLastCalledWith('2026-11-19', expect.objectContaining({ self_assessment: '第一行<br>第二行输入中' }))
 })
 
 it('keeps editing and focus intact when an earlier autosave finishes, then saves the latest draft with its new revision', async () => {
@@ -292,18 +384,16 @@ it('keeps editing and focus intact when an earlier autosave finishes, then saves
   await change(container.querySelector<HTMLSelectElement>('select[aria-label="市场情绪"]')!, '强势')
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 600)) })
   expect(mockApi.saveTradingPlan).toHaveBeenCalledTimes(1)
-  const summary = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="自评与总结"]')!
+  const summary = container.querySelector<HTMLElement>('[role="textbox"][aria-label="自评与总结"]')!
   expect(summary.closest('fieldset[disabled]')).toBeNull()
   await act(async () => { summary.focus() })
-  await change(summary, '保存期间继续写入的新内容')
-  summary.setSelectionRange(3, 3)
+  await changeRichText(summary, '保存期间继续写入的新内容')
   const submitted = mockApi.saveTradingPlan.mock.calls[0][1] as TradingPlanDraft
   await act(async () => finish({ ...empty(), ...submitted, revision: 'revision-1' }))
   await flush()
-  expect(container.querySelector('textarea[aria-label="自评与总结"]')).toBe(summary)
+  expect(container.querySelector('[role="textbox"][aria-label="自评与总结"]')).toBe(summary)
   expect(document.activeElement).toBe(summary)
-  expect(summary.selectionStart).toBe(3)
-  expect(summary.value).toBe('保存期间继续写入的新内容')
+  expect(summary.textContent).toBe('保存期间继续写入的新内容')
   expect(container.textContent).toContain('有未保存的修改')
   await act(async () => { summary.blur() })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 600)) })
@@ -587,9 +677,35 @@ it('highlights unsafe answers with reversed non-MA review polarity, preserves th
   expect(warning()).toBeNull()
 })
 
-it('syncs today prices and MA choices together while retaining missing choices and manual notes', async () => {
+it('shows an execution deviation reason when the plan was not followed and saves it', async () => {
+  window.localStorage.setItem('trading-plan-auto-save', 'false')
+  await render()
+  const no = container.querySelectorAll<HTMLInputElement>('fieldset[aria-label="1. 是否按照计划执行"] input')[1]
+  await click(no)
+  const reason = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="1. 是否按照计划执行 · 偏差原因"]')!
+  expect(reason.placeholder).toContain('未按计划执行')
+  await change(reason, '提前止盈，没有等到计划目标位')
+  const stop = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="1. 是否按照计划执行 · 什么时候无条件止损"]')!
+  expect(stop.placeholder).toBe('无条件止损的价格、时间或条件')
+  await change(stop, '跌破5日均线无条件止损')
+  const row = stop.closest('div.grid')!
+  expect([...row.children].map(element => element.tagName)).toEqual(['FIELDSET', 'LABEL', 'LABEL', 'LABEL'])
+  expect(row.lastElementChild?.querySelector('select')?.getAttribute('aria-label')).toBe('1. 是否按照计划执行评分')
+  expect(container.textContent).toContain('偏差原因')
+  await click(button('保存计划'))
+  expect(mockApi.saveTradingPlan).toHaveBeenCalledWith('2026-11-19', expect.objectContaining({
+    execution_review: expect.objectContaining({ answer: false, reason: '提前止盈，没有等到计划目标位', stop_loss: '跌破5日均线无条件止损' }),
+  }))
+  await click(container.querySelectorAll<HTMLInputElement>('fieldset[aria-label="1. 是否按照计划执行"] input')[0])
+  expect(container.querySelector('textarea[aria-label="1. 是否按照计划执行 · 偏差原因"]')).toBeNull()
+  expect(stop.value).toBe('跌破5日均线无条件止损')
+})
+
+it('syncs the selected day without overwriting current prices and retains missing choices and notes', async () => {
   let resolve!: (result: unknown) => void
   mockApi.syncTradingPlan.mockReturnValue(new Promise(done => { resolve = done }))
+  mockApi.tradingPlanQuotes.mockResolvedValue({ rows: [{ symbol: '600000.SH', price: 12.36,
+    quote_freshness: { state: 'live', data_date: '2026-11-19', message: '实时行情' } }] })
   await render()
   expect(button('同步').disabled).toBe(true)
   await click(button('选择浦发银行'))
@@ -602,13 +718,13 @@ it('syncs today prices and MA choices together while retaining missing choices a
   expect(container.querySelector<HTMLButtonElement>('[aria-label="计划日期"]')!.disabled).toBe(true)
   await act(async () => resolve({ date: '2026-11-19', rows: [{
     symbol: '600000.SH', price: 8.23, ma5_price: 8.5, above_ma5: false, above_ma10: true, above_ma20: null,
-    quote_freshness: { state: 'live', data_date: '2026-11-19', message: '实时行情' },
+    quote_freshness: { state: 'historical', data_date: '2026-11-19', message: '所选日期行情' },
     issues: ['缺少20日均线数据，保留原有勾选'],
   }] }))
   await flush()
   expect([...container.querySelectorAll<HTMLInputElement>('fieldset[aria-label="浦发银行是否在5天线上"] input')].map(input => input.checked)).toEqual([false, true])
   for (const days of [10, 20]) expect(container.querySelector<HTMLInputElement>(`fieldset[aria-label="浦发银行是否在${days}天线上"] input`)!.checked).toBe(true)
-  expect(container.textContent).toContain('8.23')
+  expect(container.querySelector('[aria-label="当前价格"]')?.textContent).toContain('12.36实时2026-11-19')
   expect(container.textContent).toContain('回填 2 项均线判断')
   expect(container.textContent).toContain('缺少20日均线数据')
   expect(container.querySelector<HTMLTextAreaElement>('textarea[aria-label="浦发银行 · 持仓理由"]')!.value).toBe('等待突破')
@@ -626,26 +742,38 @@ it('syncs today prices and MA choices together while retaining missing choices a
 })
 
 it('keeps MA choices on sync failure and allows retry', async () => {
-  mockApi.syncTradingPlan.mockRejectedValueOnce(new Error('本次未取得最新行情'))
+  mockApi.syncTradingPlan.mockRejectedValueOnce(new Error('所选日期暂无行情'))
   mockApi.syncTradingPlan.mockResolvedValueOnce({ date: '2026-11-19', rows: [] })
   await render()
   await click(button('选择浦发银行'))
   await click(container.querySelector<HTMLInputElement>('fieldset[aria-label="浦发银行是否在5天线上"] input')!)
   await click(button('同步'))
-  expect(container.textContent).toContain('同步失败：本次未取得最新行情')
+  expect(container.textContent).toContain('同步失败：所选日期暂无行情')
   expect(container.querySelector<HTMLInputElement>('fieldset[aria-label="浦发银行是否在5天线上"] input')!.checked).toBe(true)
   await click(button('同步'))
   expect(mockApi.syncTradingPlan).toHaveBeenCalledTimes(2)
   expect(container.textContent).not.toContain('同步失败：')
 })
 
-it('disables syncing historical plans so today quotes cannot overwrite history', async () => {
+it.each(['2026-11-18', '2026-11-19'])('syncs data for the selected plan date %s and fills MA choices and stop price', async day => {
+  mockApi.tradingPlanQuotes.mockResolvedValue({ rows: [{ symbol: '600000.SH', price: 12.36,
+    quote_freshness: { state: 'live', data_date: '2026-11-19', message: '实时行情' } }] })
+  mockApi.syncTradingPlan.mockResolvedValueOnce({ date: day, rows: [{
+    symbol: '600000.SH', price: 10, ma5_price: 9.5, above_ma5: true, above_ma10: false, above_ma20: true,
+    quote_freshness: { state: 'historical', data_date: day, message: '历史行情' }, issues: [],
+  }] })
   await render()
-  await selectDate('2026-11-18')
+  await selectDate(day)
   await click(button('选择浦发银行'))
-  expect(button('同步').disabled).toBe(true)
-  expect(container.textContent).toContain('仅当天可同步')
-  expect(mockApi.syncTradingPlan).not.toHaveBeenCalled()
+  expect(button('同步').disabled).toBe(false)
+  expect(button('同步').title).toContain('所选计划日期')
+  await click(button('同步'))
+  expect(mockApi.syncTradingPlan).toHaveBeenCalledWith(day, ['600000.SH'])
+  expect(container.querySelector<HTMLInputElement>('fieldset[aria-label="浦发银行是否在5天线上"] input')!.checked).toBe(true)
+  expect(container.querySelectorAll<HTMLInputElement>('fieldset[aria-label="浦发银行是否在10天线上"] input')[1].checked).toBe(true)
+  expect(container.querySelector<HTMLInputElement>('input[aria-label="浦发银行 · 止损线"]')!.value).toBe('9.50')
+  expect(container.querySelector('[aria-label="当前价格"]')?.textContent).toContain('12.36实时2026-11-19')
+  expect(container.querySelector('[aria-label="计划当日价"]')?.textContent).toContain(`10.00收盘${day}`)
 })
 
 it('preserves unsaved edits when date switching is cancelled and resets after accepting', async () => {
@@ -720,6 +848,57 @@ it('imports stocks and notes from the selected date, preserving duplicates and l
     core_theme: '当前题材', execution_review: review(),
     holdings: [holding, { symbol: '000001.SZ', name: '平安银行', reason: '历史持仓逻辑', stop_loss: '跌破9元', above_ma5: null, above_ma10: null, above_ma20: null, tomorrow_plan: '', plan_followed: null }],
   }))
+})
+
+it('autosaves imported holdings once, settles the unsaved indicator and does not enter a save loop', async () => {
+  window.localStorage.removeItem('trading-plan-auto-save')
+  mockApi.tradingPlan.mockImplementation(async (day: string) => ({ ...empty(day), holdings: day === '2026-11-18' ? [{
+    symbol: '000001.SZ', name: '平安银行', above_ma5: true, above_ma10: true, above_ma20: true,
+    reason: '沿5日线持有', stop_loss: '10.20', tomorrow_plan: '', plan_followed: null,
+  }] : [] }))
+  let revision = 0
+  mockApi.saveTradingPlan.mockImplementation(async (day: string, draft: TradingPlanDraft) => ({
+    ...empty(day), ...draft,
+    // Match Pydantic's response field order, which differs from imported-holding construction order.
+    holdings: draft.holdings.map(holding => ({
+      symbol: holding.symbol, name: holding.name, above_ma5: holding.above_ma5, above_ma10: holding.above_ma10,
+      above_ma20: holding.above_ma20, reason: holding.reason, stop_loss: holding.stop_loss,
+      tomorrow_plan: holding.tomorrow_plan, plan_followed: holding.plan_followed,
+    })),
+    revision: `revision-${++revision}`, updated_at: '2026-11-19T16:00:00+08:00',
+  }))
+  await render()
+  await selectDate('2026-11-18', '导入来源日期')
+  await click(button('导入'))
+  expect(container.textContent).toContain('均线状态确认后将自动保存')
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 650)) })
+  await flush()
+  expect(mockApi.saveTradingPlan).toHaveBeenCalledTimes(1)
+  expect(container.textContent).toContain('已保存')
+  expect(container.querySelector('[role="status"]')?.textContent).not.toContain('正在保存')
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 1200)) })
+  expect(mockApi.saveTradingPlan).toHaveBeenCalledTimes(1)
+  expect(container.textContent).not.toContain('有未保存的修改')
+})
+
+it('resets holding order to symbol order and saves that order into the plan', async () => {
+  window.localStorage.setItem('trading-plan-auto-save', 'false')
+  mockApi.tradingPlan.mockResolvedValueOnce({ ...empty('2026-11-19'), holdings: [
+    { symbol: '600519.SH', name: '贵州茅台', above_ma5: null, above_ma10: null, above_ma20: null, reason: '', stop_loss: '', tomorrow_plan: '', plan_followed: null },
+    { symbol: '000001.SZ', name: '平安银行', above_ma5: null, above_ma10: null, above_ma20: null, reason: '', stop_loss: '', tomorrow_plan: '', plan_followed: null },
+    { symbol: '600036.SH', name: '招商银行', above_ma5: null, above_ma10: null, above_ma20: null, reason: '', stop_loss: '', tomorrow_plan: '', plan_followed: null },
+  ] })
+  await render()
+  const names = () => [...container.querySelectorAll<HTMLButtonElement>('button[aria-label^="查看"]')]
+    .map(button => button.getAttribute('aria-label')!.match(/^查看(.+?) /)![1])
+  expect(names()).toEqual(['贵州茅台', '平安银行', '招商银行'])
+
+  await click(button('重置排序'))
+  expect(names()).toEqual(['平安银行', '招商银行', '贵州茅台'])
+  expect(container.textContent).toContain('有未保存的修改')
+  await click(button('保存计划'))
+  expect((mockApi.saveTradingPlan.mock.calls.at(-1)![1] as TradingPlanDraft).holdings.map(holding => holding.symbol))
+    .toEqual(['000001.SZ', '600036.SH', '600519.SH'])
 })
 
 it('defaults the import date to the previous calendar day across year boundaries and resets when switching plans', async () => {

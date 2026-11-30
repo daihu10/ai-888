@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -128,6 +128,20 @@ def test_daily_roundtrip_and_average(client):
     assert client.get(url).json() == updated
 
 
+def test_self_assessment_accepts_formatted_html_within_text_limit(client):
+    html = "".join("<strong>x</strong>" for _ in range(1000))
+    response = client.put("/api/custom/trading-plan/2026-11-19", json={"self_assessment": html})
+    assert response.status_code == 200
+    assert response.json()["self_assessment"] == html
+
+
+def test_self_assessment_accepts_pasted_image_data_uri(client):
+    html = '<p><img src="data:image/png;base64,' + "A" * 60_000 + '" alt="粘贴的图片"></p>'
+    response = client.put("/api/custom/trading-plan/2026-11-19", json={"self_assessment": html})
+    assert response.status_code == 200
+    assert response.json()["self_assessment"] == html
+
+
 @pytest.mark.parametrize("field,value", [
     ("highest_board_count", -1), ("limit_up_count", 1.5),
     ("limit_down_count", -1), ("limit_down_count", 10001),
@@ -143,6 +157,7 @@ def test_daily_roundtrip_and_average(client):
     ("holdings", [{"symbol": "600000.SH", "name": "浦发", "above_ma20": 1}]),
     ("holdings", [{"symbol": "600000.SH", "name": "浦发", "plan_followed": "yes"}]),
     ("holdings", [{"symbol": "600000.SH", "name": "浦发", "tomorrow_plan": "x" * 5001}]),
+    pytest.param("self_assessment", "x" * 3_000_001, id="self_assessment_too_long"),
     ("core_theme", "x" * 501), ("overall_score", 10),
 ])
 def test_invalid_input_is_not_saved(client, field, value):
@@ -386,16 +401,14 @@ def test_plan_day_prices_validation_and_read_failure(client):
 def sync_market(client, monkeypatch):
     day = date(2026, 11, 19)
     now = datetime(2026, 11, 19, 10, 0, tzinfo=CN_TZ)
-    monkeypatch.setattr(plans, "cn_today", lambda: day)
-    monkeypatch.setattr(plans, "capability_gate", lambda _: (True, "测试实时源"))
     monkeypatch.setattr(QuoteFreshness, "for_request", lambda _: QuoteFreshness(now=now, trading=True))
     frame = pl.DataFrame({
         "symbol": ["600000.SH", "000001.SZ"], "date": [day, day],
         "raw_close": [10., 12.], "close": [5., 12.],
         "ma5": [6., 11.], "ma10": [5., 13.], "ma20": [4., None],
-        "quote_ts": [int(now.timestamp() * 1000)] * 2,
     })
     repo = SimpleNamespace(get_enriched_latest=Mock(return_value=(frame, day)))
+    repo.get_enriched_range = Mock(return_value=frame)
     qs = SimpleNamespace(status=Mock(return_value={"paused": False}),
                          subscribe_quotes=Mock(), unsubscribe_quotes=Mock(),
                          refresh=Mock(return_value={"updated": True}))
@@ -403,7 +416,7 @@ def sync_market(client, monkeypatch):
     return day, repo, qs
 
 
-def test_sync_refreshes_once_and_compares_adjusted_prices_without_saving_plan(client, sync_market):
+def test_sync_reads_selected_day_and_compares_adjusted_prices_without_refreshing_or_saving(client, sync_market):
     day, repo, qs = sync_market
     response = client.post("/api/custom/trading-plan/sync", json={
         "date": str(day), "symbols": ["600000.SH", "000001.SZ", "600000.SH"],
@@ -418,25 +431,23 @@ def test_sync_refreshes_once_and_compares_adjusted_prices_without_saving_plan(cl
     assert [first[f"above_ma{n}"] for n in (5, 10, 20)] == [False, True, True]
     assert [second[f"above_ma{n}"] for n in (5, 10, 20)] == [True, False, None]
     assert "缺少20日均线" in second["issues"][0]
-    qs.refresh.assert_called_once()
-    repo.get_enriched_latest.assert_called_once()
-    assert qs.subscribe_quotes.call_args.args[1] == ["600000.SH", "000001.SZ"]
-    qs.unsubscribe_quotes.assert_called_once_with(qs.subscribe_quotes.call_args.args[0])
+    repo.get_enriched_range.assert_called_once_with(
+        day, day, symbols=["600000.SH", "000001.SZ"],
+        columns=["symbol", "date", "raw_close", "close", "ma5", "ma10", "ma20"],
+    )
+    qs.refresh.assert_not_called()
+    qs.subscribe_quotes.assert_not_called()
     assert client.get("/api/custom/trading-plan").json() == {"dates": []}
 
 
-def test_sync_skips_old_misattributed_missing_and_future_quotes(client, sync_market):
+def test_sync_rejects_rows_outside_selected_day_and_invalid_selected_prices(client, sync_market):
     day, repo, _ = sync_market
-    now = datetime(2026, 11, 19, 10, tzinfo=CN_TZ)
-    yesterday = datetime(2026, 11, 18, 10, tzinfo=CN_TZ)
-    future = datetime(2026, 11, 20, 10, tzinfo=CN_TZ)
     symbols = [f"{i:06}.SH" for i in range(5)]
-    repo.get_enriched_latest.return_value = (pl.DataFrame({
-        "symbol": symbols, "date": [day, yesterday.date(), day, day, day],
-        "raw_close": [10., 10., 10., None, float("inf")], "close": [10.] * 5,
+    repo.get_enriched_range.return_value = pl.DataFrame({
+        "symbol": symbols, "date": [day - timedelta(days=1), day + timedelta(days=1), day, day, day],
+        "raw_close": [10., 10., None, 0., float("inf")], "close": [10.] * 5,
         "ma5": [5.] * 5, "ma10": [5.] * 5, "ma20": [5.] * 5,
-        "quote_ts": [int(t.timestamp() * 1000) for t in [yesterday, now, future, now, now]],
-    }), day)
+    })
     response = client.post("/api/custom/trading-plan/sync", json={"date": str(day), "symbols": symbols})
     assert response.status_code == 200
     for row in response.json()["rows"]:
@@ -456,10 +467,10 @@ def test_sync_skips_old_misattributed_missing_and_future_quotes(client, sync_mar
 ])
 def test_sync_stop_price_rounding_and_invalid_ma_preserves_stop(client, sync_market, close, ma5, raw, expected):
     day, repo, _ = sync_market
-    frame, _ = repo.get_enriched_latest.return_value
-    repo.get_enriched_latest.return_value = (frame.filter(pl.col("symbol") == "600000.SH").with_columns(
+    frame = repo.get_enriched_range.return_value
+    repo.get_enriched_range.return_value = frame.filter(pl.col("symbol") == "600000.SH").with_columns(
         pl.lit(close).alias("close"), pl.lit(ma5).alias("ma5"), pl.lit(raw).alias("raw_close"),
-    ), day)
+    )
     response = client.post("/api/custom/trading-plan/sync", json={"date": str(day), "symbols": ["600000.SH"]})
     assert response.status_code == 200
     row = response.json()["rows"][0]
@@ -469,47 +480,91 @@ def test_sync_stop_price_rounding_and_invalid_ma_preserves_stop(client, sync_mar
         assert any("止损线" in issue for issue in row["issues"])
 
 
-@pytest.mark.parametrize("failure", [False, RuntimeError("private provider details")])
-def test_sync_failure_releases_demand_and_does_not_return_stale_success(client, sync_market, failure):
+def test_sync_fails_closed_if_local_history_read_fails(client, sync_market):
     day, repo, qs = sync_market
-    if isinstance(failure, Exception):
-        qs.refresh.side_effect = failure
-    else:
-        qs.refresh.return_value = {"updated": False}
+    repo.get_enriched_range.side_effect = OSError("private local path")
     response = client.post("/api/custom/trading-plan/sync", json={"date": str(day), "symbols": ["600000.SH"]})
     assert response.status_code == 503
-    assert "private provider details" not in response.text
-    qs.unsubscribe_quotes.assert_called_once()
-    repo.get_enriched_latest.assert_not_called()
-
-
-def test_sync_only_accepts_today_and_available_unpaused_source(client, sync_market, monkeypatch):
-    day, _, qs = sync_market
-    request = {"date": "2026-11-18", "symbols": ["600000.SH"]}
-    assert client.post("/api/custom/trading-plan/sync", json=request).status_code == 409
-    request["date"] = str(day)
-    monkeypatch.setattr(plans, "capability_gate", lambda _: (False, "不可用"))
-    assert client.post("/api/custom/trading-plan/sync", json=request).status_code == 503
-    monkeypatch.setattr(plans, "capability_gate", lambda _: (True, "可用"))
-    qs.status.return_value = {"paused": True}
-    assert client.post("/api/custom/trading-plan/sync", json=request).status_code == 503
-    qs.subscribe_quotes.assert_not_called()
+    assert "private local path" not in response.text
     qs.refresh.assert_not_called()
 
 
+@pytest.mark.parametrize("plan_day", ["2026-11-18", "2026-11-19"])
+def test_sync_uses_the_selected_historical_or_current_plan_day(client, sync_market, plan_day):
+    _, repo, qs = sync_market
+    repo.get_enriched_range.return_value = repo.get_enriched_range.return_value.with_columns(
+        pl.lit(date.fromisoformat(plan_day)).alias("date"),
+    )
+    response = client.post("/api/custom/trading-plan/sync", json={
+        "date": plan_day, "symbols": ["600000.SH"],
+    })
+    assert response.status_code == 200
+    assert response.json()["date"] == plan_day
+    row = response.json()["rows"][0]
+    assert row["price"] == 10.
+    assert row["quote_freshness"]["data_date"] == plan_day
+    assert row["quote_freshness"]["state"] == "historical"
+    assert row["ma5_price"] == 12.
+    assert [row[f"above_ma{n}"] for n in (5, 10, 20)] == [False, True, True]
+    repo.get_enriched_range.assert_called_once()
+    qs.refresh.assert_not_called()
+
+
+def test_sync_reads_selected_day_before_market_open(client, sync_market, monkeypatch):
+    day, _, _ = sync_market
+    now = datetime(2026, 11, 20, 8, 0, tzinfo=CN_TZ)
+    monkeypatch.setattr(QuoteFreshness, "for_request", lambda _: QuoteFreshness(now=now, trading=True))
+    response = client.post("/api/custom/trading-plan/sync", json={"date": str(day), "symbols": ["600000.SH"]})
+    assert response.status_code == 200
+    row = response.json()["rows"][0]
+    assert row["price"] == 10.
+    assert row["quote_freshness"]["data_date"] == str(day)
+    assert row["ma5_price"] == 12.
+
+
+def test_sync_uses_local_fallback_when_enriched_history_cache_does_not_cover_day(client, sync_market):
+    day, repo, qs = sync_market
+    repo.get_enriched_range.return_value = None
+    local_row = repo.get_enriched_latest.return_value[0].filter(pl.col("symbol") == "600000.SH")
+    repo.get_daily = Mock(return_value=local_row)
+    response = client.post("/api/custom/trading-plan/sync", json={"date": str(day), "symbols": ["600000.SH"]})
+    assert response.status_code == 200
+    assert response.json()["rows"][0]["price"] == 10.
+    repo.get_daily.assert_called_once_with(
+        "600000.SH", day, day,
+        columns=["symbol", "date", "raw_close", "close", "ma5", "ma10", "ma20"],
+    )
+    qs.refresh.assert_not_called()
+
+
+def test_sync_does_not_use_future_date_even_if_requested(client, sync_market):
+    day, repo, _ = sync_market
+    response = client.post("/api/custom/trading-plan/sync", json={
+        "date": str(day + timedelta(days=1)), "symbols": ["600000.SH"],
+    })
+    assert response.status_code == 200
+    row = response.json()["rows"][0]
+    assert row["price"] is None
+    assert row["ma5_price"] is None
+    assert row["issues"] == ["暂无所选日期的有效行情，保留原有勾选和止损线"]
+    repo.get_enriched_range.assert_not_called()
+
+
 def test_sync_hundred_symbols_uses_two_temporary_demand_batches(client, sync_market):
-    day, _, qs = sync_market
+    day, repo, qs = sync_market
     response = client.post("/api/custom/trading-plan/sync", json={
         "date": str(day), "symbols": [f"{i:06}.SH" for i in range(100)],
     })
     assert response.status_code == 200
-    assert [len(call.args[1]) for call in qs.subscribe_quotes.call_args_list] == [64, 36]
-    assert qs.unsubscribe_quotes.call_count == 2
-    qs.refresh.assert_called_once()
+    assert len(response.json()["rows"]) == 100
+    repo.get_enriched_range.assert_called_once()
+    qs.subscribe_quotes.assert_not_called()
+    qs.refresh.assert_not_called()
 
 
 @pytest.mark.parametrize("symbols", [[], ["../../secret"], ["600000.SH"] * 101])
 def test_sync_validates_symbols_before_fetching(client, sync_market, symbols):
-    day, _, qs = sync_market
+    day, repo, qs = sync_market
     assert client.post("/api/custom/trading-plan/sync", json={"date": str(day), "symbols": symbols}).status_code == 422
+    repo.get_enriched_range.assert_not_called()
     qs.refresh.assert_not_called()

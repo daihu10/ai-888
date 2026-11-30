@@ -12,7 +12,6 @@ from app.services.quote_freshness import QuoteFreshness
 from app.services.trading_plan import (
     PlanConflictError,
     PlanModel,
-    PlanSyncError,
     SavePlan,
     TradingPlan,
 )
@@ -25,8 +24,6 @@ def _call(operation, *args):
         return operation(*args)
     except PlanConflictError as exc:
         raise HTTPException(409, str(exc)) from exc
-    except PlanSyncError as exc:
-        raise HTTPException(503, str(exc)) from exc
     except OSError as exc:
         raise HTTPException(503, "交易计划读写失败，请检查数据目录权限或磁盘空间后重试") from exc
 
@@ -90,9 +87,8 @@ class SyncHoldings(PlanModel):
 def sync_holdings(request: Request, body: SyncHoldings):
     repo = getattr(request.app.state, "repo", None)
     if repo is None:
-        raise HTTPException(503, "行情数据仓库暂不可用，请稍后重试")
+        raise HTTPException(503, "本地行情数据仓库暂不可用，请稍后重试")
     symbols = list(dict.fromkeys(body.symbols))
-    _call(service.refresh_holdings, getattr(request.app.state, "quote_service", None), body.date, symbols)
     return {"date": body.date, "rows": _call(
         service.synced_holdings, repo, body.date, symbols, QuoteFreshness.for_request(request),
     )}

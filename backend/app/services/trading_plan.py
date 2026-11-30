@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import math
 import threading
 from datetime import date, datetime, timedelta, timezone
@@ -14,16 +13,15 @@ import polars as pl
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, computed_field, model_validator
 
 from app.config import settings
-from app.data_providers.capabilities import capability_gate
-from app.market_time import cn_now, cn_today
+from app.market_time import cn_now
 from app.services.fs_utils import atomic_write_text
 
 _LOCK = threading.RLock()
 _BEIJING = timezone(timedelta(hours=8))
-logger = logging.getLogger(__name__)
 Score = Annotated[int, Field(strict=True, ge=1, le=10)]
 Count = Annotated[int, Field(strict=True, ge=0, le=10000)]
 Note = Annotated[str, Field(max_length=5000)]
+RichText = Annotated[str, Field(max_length=3_000_000)]
 Answer = Annotated[bool, Field(strict=True)]
 
 
@@ -55,10 +53,6 @@ def plan_calendar(year: int) -> dict:
 
 
 class PlanConflictError(ValueError):
-    pass
-
-
-class PlanSyncError(RuntimeError):
     pass
 
 
@@ -131,56 +125,53 @@ def plan_day_prices(repo, day: date, symbols: list[str]) -> list[dict]:
             for symbol in symbols]
 
 
-def refresh_holdings(quote_service, day: date, symbols: list[str]) -> None:
-    """显式同步仅请求当天行情，沿用统一取数锁、源路由与指标更新流程。"""
-    if day != cn_today():
-        raise PlanConflictError("仅当天计划可以同步行情，历史日期请手工填写")
-    if quote_service is None:
-        raise PlanSyncError("行情服务暂不可用，请稍后重试")
-    usable, _ = capability_gate("realtime")
-    if not usable:
-        raise PlanSyncError("当前数据源不支持实时行情，请在设置中配置可用数据源")
-    if quote_service.status().get("paused"):
-        raise PlanSyncError("行情同步暂时暂停，请等待数据任务结束后重试")
-    leases = []
-    try:
-        for start in range(0, len(symbols), 64):
-            client_id = f"plan_{uuid4().hex}"
-            quote_service.subscribe_quotes(client_id, symbols[start:start + 64])
-            leases.append(client_id)
-        result = quote_service.refresh()
-        if not result.get("updated"):
-            raise PlanSyncError("本次未取得最新行情，请检查数据源或稍后重试；原有勾选已保留")
-    except PlanSyncError:
-        raise
-    except Exception as exc:
-        logger.exception("交易计划行情同步失败")
-        raise PlanSyncError("行情同步失败，请检查数据源或稍后重试；原有勾选已保留") from exc
-    finally:
-        for client_id in leases:
-            try:
-                quote_service.unsubscribe_quotes(client_id)
-            except Exception:  # noqa: BLE001 -- lease expiry remains the cleanup fallback
-                logger.warning("交易计划临时行情订阅释放失败，将按租期自动过期", exc_info=True)
+_SYNC_COLUMNS = ["symbol", "date", "raw_close", "close", "ma5", "ma10", "ma20"]
+
+
+def _plan_day_holding_rows(repo, day: date, symbols: list[str]) -> dict:
+    """读取所选日期的本地 enriched 行；缓存不覆盖时退回本地单股日线计算。"""
+    if repo is None:
+        return {}
+
+    frame = None
+    get_range = getattr(repo, "get_enriched_range", None)
+    if callable(get_range):
+        frame = get_range(day, day, symbols=symbols, columns=_SYNC_COLUMNS)
+
+    rows = {}
+    if frame is not None and set(_SYNC_COLUMNS) <= set(frame.columns) and not frame.is_empty():
+        selected = frame.filter(pl.col("symbol").is_in(symbols) & (pl.col("date") == day))
+        rows = {row["symbol"]: row for row in selected.to_dicts()}
+
+    # The history cache may cover the date but not a newly listed or backfilled
+    # holding. Use the repository's local single-symbol calculation for those rows.
+    missing = [symbol for symbol in symbols if symbol not in rows]
+    get_daily = getattr(repo, "get_daily", None)
+    if callable(get_daily):
+        for symbol in missing:
+            daily = get_daily(symbol, day, day, columns=_SYNC_COLUMNS)
+            if daily.is_empty() or not set(_SYNC_COLUMNS) <= set(daily.columns):
+                continue
+            selected = daily.filter((pl.col("symbol") == symbol) & (pl.col("date") == day))
+            if selected.height:
+                rows[symbol] = selected.to_dicts()[-1]
+    return rows
 
 
 def synced_holdings(repo, day: date, symbols: list[str], freshness) -> list[dict]:
-    if day != freshness.now.date():
-        raise PlanConflictError("日期已变更，请切换到当天计划后重新同步")
-    by_symbol = _holding_rows(repo, symbols)
+    by_symbol = _plan_day_holding_rows(repo, day, symbols) if day <= freshness.now.date() else {}
     rows = []
     for symbol in symbols:
         source = by_symbol.get(symbol, {})
         raw_price = source.get("raw_close")
-        provenance = freshness.describe({**source, "close": raw_price})
+        provenance = freshness.describe({**source, "close": raw_price}, historical=True)
         row = {"symbol": symbol, "price": None, "quote_freshness": provenance,
                "above_ma5": None, "above_ma10": None, "above_ma20": None, "ma5_price": None, "issues": []}
-        # 同时检查行日期与行情时间归属；旧日快照不能冒充今天的价格或均线。
-        if (str(source.get("date", ""))[:10] != day.isoformat()
-                or provenance["data_date"] != day.isoformat()
-                or provenance["state"] in {"missing", "stale", "unknown"}
+        # 严格使用计划日快照；不允许相邻日期或当前实时行情冒充。
+        source_date = str(source.get("date", ""))[:10]
+        if (source_date != day.isoformat() or provenance["data_date"] != day.isoformat()
                 or not _valid_price(raw_price)):
-            row["issues"].append("暂无有效的当天行情，保留原有勾选和止损线")
+            row["issues"].append("暂无所选日期的有效行情，保留原有勾选和止损线")
         else:
             row["price"] = raw_price
             # maN 与 enriched.close 都为前复权口径；不得使用 raw_close 比较。
@@ -222,7 +213,7 @@ class PlanDraft(PlanModel):
     execution_review: Review = Field(default_factory=Review)
     ma5_review: Review = Field(default_factory=Review)
     ma20_review: Review = Field(default_factory=Review)
-    self_assessment: Note = ""
+    self_assessment: RichText = ""
 
     @model_validator(mode="after")
     def unique_holdings(self):

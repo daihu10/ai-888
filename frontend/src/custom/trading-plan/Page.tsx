@@ -1,7 +1,13 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Import, Loader2, RefreshCw, Save, ShieldAlert, Trash2 } from 'lucide-react'
+import { Editor, Toolbar } from '@wangeditor/editor-for-react'
+import type { IDomEditor, IEditorConfig, IToolbarConfig } from '@wangeditor/editor'
+import '@wangeditor/editor/dist/css/style.css'
+import { DndContext, closestCenter, KeyboardSensor, PointerSensor, useSensor, useSensors, type DragEndEvent } from '@dnd-kit/core'
+import { arrayMove, SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
+import { CSS } from '@dnd-kit/utilities'
+import { AlertTriangle, GripVertical, Import, Loader2, RefreshCw, RotateCcw, Save, ShieldAlert, Trash2 } from 'lucide-react'
 import { api, type TradingPlan, type TradingPlanDraft, type TradingPlanReview, type TradingPlanQuote, type TradingPlanDayPrice } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { fmtAssetPrice } from '@/lib/format'
@@ -18,6 +24,8 @@ const buttonClass = 'inline-flex h-8 shrink-0 items-center justify-center gap-1.
 const holdingColumns = 'sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-[100px_repeat(2,104px)_repeat(3,108px)_minmax(120px,1fr)_minmax(120px,1fr)_108px_88px_28px]'
 const reviewColumns = 'lg:grid-cols-[minmax(250px,1fr)_minmax(0,1fr)_minmax(0,1fr)_90px]'
 const AUTO_SAVE_KEY = 'trading-plan-auto-save'
+const MAX_RICH_TEXT_CHARS = 3_000_000
+const MAX_PASTED_IMAGE_BYTES = 2 * 1024 * 1024
 
 function defaultPlanDate(previous: string | null, latest: string | null) {
   const shanghaiTime = new Intl.DateTimeFormat('en-GB', {
@@ -45,13 +53,25 @@ function draftOf(plan: TradingPlan): TradingPlanDraft {
   })) }
 }
 
+function draftSnapshot(draft: TradingPlanDraft) {
+  const sortKeys = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(sortKeys)
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left.localeCompare(right))
+        .map(([key, item]) => [key, sortKeys(item)]))
+    }
+    return value
+  }
+  return JSON.stringify(sortKeys(draft))
+}
+
 function numericStopLoss(value: string) {
   return value.trim() !== '' && Number.isFinite(Number(value)) && Number(value) >= 0
 }
 
 function isTextEntry(target: EventTarget | null) {
-  return target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement
-    && ['text', 'search', 'number', 'email', 'url', 'tel', 'password'].includes(target.type)
+  return target instanceof HTMLElement && (target.isContentEditable || target.getAttribute('contenteditable') === 'true' || target instanceof HTMLTextAreaElement
+    || target instanceof HTMLInputElement && ['text', 'search', 'number', 'email', 'url', 'tel', 'password'].includes(target.type))
 }
 
 function PriceCell({ label, price, status, date, title, valueClassName }: { label: string; price?: number | null; status: string; date?: string | null; title?: string; valueClassName?: string }) {
@@ -76,10 +96,11 @@ function HoldingPrice({ quote, loading, error, valueClassName }: { quote?: Tradi
 
 function PlanDayPrice({ day, latest, historical, loading, error, valueClassName }: { day: string; latest?: TradingPlanQuote; historical?: TradingPlanDayPrice; loading: boolean; error: boolean; valueClassName?: string }) {
   const isToday = day === today()
-  const price = isToday ? latest?.quote_freshness.data_date === day ? latest.price : null : historical?.price
+  const hasPlanDayPrice = historical?.data_date === day
+  const price = hasPlanDayPrice ? historical.price : isToday ? latest?.quote_freshness.data_date === day ? latest.price : null : null
   const status = loading ? '加载中…' : error ? '价格加载失败' : price == null ? '暂无当日行情'
-    : isToday ? latest?.quote_freshness.state === 'live' ? '实时' : latest?.quote_freshness.state === 'historical' ? '最近行情' : '非实时' : '收盘'
-  return <PriceCell label="计划当日价" price={price} status={status} date={day} title={isToday ? latest?.quote_freshness.message : '所选计划日期的未复权收盘价'} valueClassName={valueClassName} />
+    : hasPlanDayPrice || !isToday ? '收盘' : latest?.quote_freshness.state === 'live' ? '实时' : latest?.quote_freshness.state === 'historical' ? '最近行情' : '非实时'
+  return <PriceCell label="计划当日价" price={price} status={status} date={day} title={isToday && !hasPlanDayPrice ? latest?.quote_freshness.message : '所选计划日期的未复权收盘价'} valueClassName={valueClassName} />
 }
 
 function Section({ title, action, extra, children }: { title: string; action?: ReactNode; extra?: ReactNode; children: ReactNode }) {
@@ -115,6 +136,67 @@ function TextField({ label, value, onChange, placeholder, hideLabel = false }: {
   </label>
 }
 
+const editorConfig: Partial<IEditorConfig> = {
+  placeholder: '记录当日交易复盘、执行得失与改进方向', maxLength: 5000,
+  MENU_CONF: { uploadImage: { base64LimitSize: MAX_PASTED_IMAGE_BYTES } },
+  customPaste: (editor, event) => {
+    const clipboard = event.clipboardData
+    if (!clipboard) return true
+    const imageFiles = new Set<File>()
+    for (const item of Array.from(clipboard.items)) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile()
+        if (file) imageFiles.add(file)
+      }
+    }
+    if (imageFiles.size === 0) {
+      for (const file of Array.from(clipboard.files)) {
+        if (file.type.startsWith('image/')) imageFiles.add(file)
+      }
+    }
+    if (imageFiles.size === 0) return true
+
+    const imageBytes = [...imageFiles].reduce((total, file) => total + file.size, 0)
+    const expectedHtmlLength = editor.getHtml().length + Math.ceil(imageBytes * 4 / 3) + imageFiles.size * 256
+    if (imageBytes > MAX_PASTED_IMAGE_BYTES || expectedHtmlLength > MAX_RICH_TEXT_CHARS) {
+      event.preventDefault()
+      toast('粘贴图片后内容会超过大小限制，请压缩图片或删减已有图片后重试', 'error')
+      return false
+    }
+    return true
+  },
+}
+const toolbarConfig: Partial<IToolbarConfig> = {}
+
+function editorHtml(value: string) {
+  const blockElement = /<\/?(p|div|h[1-6]|ul|ol|blockquote|pre|table)\b/i
+  if (blockElement.test(value)) return value
+  if (/<\/?[a-z][^>]*>/i.test(value)) return `<p>${value}</p>`
+  const escape = (line: string) => line.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+  return `<p>${value.split('\n').map(escape).join('<br>')}</p>`
+}
+
+function RichTextEditor({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  const [editor, setEditor] = useState<IDomEditor | null>(null)
+
+  return <div className="overflow-hidden rounded-btn border border-border/70 focus-within:ring-2 focus-within:ring-accent/40"
+    style={{
+      '--w-e-textarea-bg-color': 'hsl(var(--base))', '--w-e-textarea-color': 'hsl(var(--fg-primary))',
+      '--w-e-textarea-border-color': 'hsl(var(--border))', '--w-e-textarea-slight-border-color': 'hsl(var(--border))',
+      '--w-e-textarea-slight-color': 'hsl(var(--fg-muted))', '--w-e-toolbar-color': 'hsl(var(--fg-secondary))',
+      '--w-e-toolbar-bg-color': 'hsl(var(--surface))', '--w-e-toolbar-active-color': 'hsl(var(--fg-primary))',
+      '--w-e-toolbar-active-bg-color': 'hsl(var(--elevated))', '--w-e-toolbar-border-color': 'hsl(var(--border))',
+      '--w-e-toolbar-disabled-color': 'hsl(var(--fg-muted))',
+    } as React.CSSProperties}>
+    <div role="toolbar" aria-label="自评与总结格式工具栏"><Toolbar editor={editor} defaultConfig={toolbarConfig} mode="default" /></div>
+    <Editor value={editorHtml(value)} defaultConfig={editorConfig} onCreated={instance => {
+      instance.getEditableContainer().setAttribute('aria-label', '自评与总结')
+      setEditor(instance)
+    }}
+      onChange={editor => onChange(editor.getHtml())} mode="default" style={{ height: '250px', overflowY: 'auto' }} />
+  </div>
+}
+
 function StopLossField({ name, value, onChange }: { name: string; value: string; onChange: (value: string) => void }) {
   const legacyId = useId()
   const legacyNote = value !== '' && !numericStopLoss(value)
@@ -130,11 +212,28 @@ function StopLossField({ name, value, onChange }: { name: string; value: string;
   </label>
 }
 
-function ReviewRow({ title, value, onChange, details = false, dangerValue = false }: { title: string; value: TradingPlanReview; onChange: (value: TradingPlanReview) => void; details?: boolean; dangerValue?: boolean }) {
+function SortableHolding({ id, disabled, children }: { id: string; disabled: boolean; children: (handle: ReactNode) => ReactNode }) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id, disabled })
+  const style: React.CSSProperties = {
+    transform: CSS.Transform.toString(transform), transition,
+    position: 'relative', zIndex: isDragging ? 1 : undefined,
+    opacity: isDragging ? 0.72 : undefined,
+  }
+  const handle = <button type="button" aria-label={`拖动${id}调整顺序`} title="拖动调整持仓顺序" disabled={disabled}
+    className="inline-flex h-7 w-5 shrink-0 touch-none cursor-grab items-center justify-center rounded text-muted hover:bg-elevated hover:text-foreground active:cursor-grabbing disabled:cursor-not-allowed"
+    {...attributes} {...listeners}><GripVertical aria-hidden="true" className="h-4 w-4" /></button>
+  return <div ref={setNodeRef} style={style} className={`grid min-w-0 items-center gap-2 border-b border-border/40 py-2 last:border-0 ${holdingColumns} ${isDragging ? 'rounded border border-accent/50 bg-surface shadow-lg' : ''}`}>
+    {children(handle)}
+  </div>
+}
+
+function ReviewRow({ title, value, onChange, details = false, deviation = false, dangerValue = false }: { title: string; value: TradingPlanReview; onChange: (value: TradingPlanReview) => void; details?: boolean; deviation?: boolean; dangerValue?: boolean }) {
   return <div className={`grid min-w-0 items-center gap-2 border-t border-border/50 py-2 ${reviewColumns}`}>
       <YesNo label={title} value={value.answer} onChange={answer => onChange({ ...value, answer })} dangerValue={dangerValue} />
-    {details ? <>
-      <TextField label={`${title} · 持股理由`} hideLabel value={value.reason} onChange={reason => onChange({ ...value, reason })} placeholder="持股理由" />
+    {details || deviation ? <>
+      {deviation && value.answer !== false
+        ? <p className="text-xs text-muted">选择“否”后填写偏差原因</p>
+        : <TextField label={`${title} · 偏差原因`} hideLabel value={value.reason} onChange={reason => onChange({ ...value, reason })} placeholder={deviation ? '填写未按计划执行的偏差原因' : '填写偏差原因'} />}
       <TextField label={`${title} · 什么时候无条件止损`} hideLabel value={value.stop_loss} onChange={stop_loss => onChange({ ...value, stop_loss })} placeholder="无条件止损的价格、时间或条件" />
     </> : <p className="text-xs text-muted lg:col-span-2">按当日实际执行情况评分</p>}
       <label className="min-w-0 text-xs text-secondary">
@@ -149,11 +248,16 @@ function ReviewRow({ title, value, onChange, details = false, dangerValue = fals
 
 function PlanEditor({ initial, autoSaveEnabled, onDirty, onPending, onNegativeCount, reload }: { initial: TradingPlan; autoSaveEnabled: boolean; onDirty: (value: boolean) => void; onPending: (value: boolean) => void; onNegativeCount: (value: number) => void; reload: () => void }) {
   const [draft, setDraft] = useState(() => draftOf(initial))
+  const savedDraft = useRef(draftOf(initial))
   const [feedback, setFeedback] = useState('')
   const [importDate, setImportDate] = useState(() => previousDay(initial.date))
   const [textEditing, setTextEditing] = useState(false)
   const [composing, setComposing] = useState(false)
   const lastAutoSaveAttempt = useRef<string | null>(null)
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  )
   const queryClient = useQueryClient()
   const symbols = draft.holdings.map(holding => holding.symbol).sort()
   const quotes = useQuery({
@@ -167,7 +271,7 @@ function PlanEditor({ initial, autoSaveEnabled, onDirty, onPending, onNegativeCo
     enabled: isHistorical && symbols.length > 0, staleTime: 60_000,
   })
   const dayPriceBySymbol = new Map(dayPrices.data?.rows.map(price => [price.symbol, price]))
-  const dirty = JSON.stringify(draft) !== JSON.stringify(draftOf(initial))
+  const dirty = draftSnapshot(draft) !== draftSnapshot(savedDraft.current)
   const negativeCount = [draft.market_above_ma5, draft.matches_mode,
     draft.holding_execution_followed, draft.target_stocks_followed,
     ...draft.holdings.flatMap(holding => [holding.above_ma5, holding.above_ma10, holding.above_ma20, holding.plan_followed]),
@@ -181,6 +285,7 @@ function PlanEditor({ initial, autoSaveEnabled, onDirty, onPending, onNegativeCo
     mutationFn: ({ snapshot }: { snapshot: TradingPlanDraft; origin: 'manual' | 'auto' }) => api.saveTradingPlan(initial.date, snapshot),
     onSuccess: (plan, { origin }) => {
       // A background save must not replace text entered while the request was in flight.
+      savedDraft.current = draftOf(plan)
       setDraft(current => ({ ...current, revision: plan.revision }))
       queryClient.setQueryData(QK.tradingPlan(initial.date), plan)
       void queryClient.invalidateQueries({ queryKey: QK.tradingPlanDates })
@@ -191,16 +296,19 @@ function PlanEditor({ initial, autoSaveEnabled, onDirty, onPending, onNegativeCo
   const sync = useMutation({
     mutationFn: () => api.syncTradingPlan(initial.date, symbols),
     onSuccess: async result => {
-      const key = QK.tradingPlanQuotes(symbols)
+      const key = QK.tradingPlanPrices(initial.date, symbols)
       await queryClient.cancelQueries({ queryKey: key })
-      queryClient.setQueryData<{ rows: TradingPlanQuote[] }>(key, current => ({
+      const bySymbol = new Map(result.rows.map(row => [row.symbol, row]))
+      queryClient.setQueryData<{ date: string; rows: TradingPlanDayPrice[] }>(key, current => ({
+        date: initial.date,
         rows: symbols.flatMap(symbol => {
-          const latest = result.rows.find(row => row.symbol === symbol && row.price !== null)
+          const synced = result.date === initial.date ? bySymbol.get(symbol) : undefined
           const previous = current?.rows.find(row => row.symbol === symbol)
-          return latest ? [latest] : previous ? [previous] : []
+          if (!synced) return previous ? [previous] : []
+          const valid = synced.price !== null && synced.quote_freshness.data_date === initial.date
+          return [{ symbol, price: valid ? synced.price : null, data_date: valid ? initial.date : null }]
         }),
       }))
-      const bySymbol = new Map(result.rows.map(row => [row.symbol, row]))
       setDraft(current => ({ ...current, holdings: current.holdings.map(holding => {
         const row = bySymbol.get(holding.symbol)
         if (!row) return holding
@@ -230,7 +338,7 @@ function PlanEditor({ initial, autoSaveEnabled, onDirty, onPending, onNegativeCo
       }
       setFeedback(total === 0 ? `${sourceDate} 没有可导入的持仓标的，请选择其他日期。`
         : additions.length === 0 ? `${sourceDate} 的股票均已在当前持仓标的中，无需重复导入。`
-        : `已从 ${sourceDate} 导入 ${additions.length} 只股票${total > additions.length ? `，跳过 ${total - additions.length} 只已有股票` : ''}，带入持仓理由和止损线。请确认均线状态后保存计划。`)
+        : `已从 ${sourceDate} 导入 ${additions.length} 只股票${total > additions.length ? `，跳过 ${total - additions.length} 只已有股票` : ''}，带入持仓理由和止损线。${autoSaveEnabled ? '均线状态确认后将自动保存。' : '请确认均线状态后手动保存计划。'}`)
     },
   })
   const pending = save.isPending || sync.isPending || importHoldings.isPending
@@ -256,6 +364,24 @@ function PlanEditor({ initial, autoSaveEnabled, onDirty, onPending, onNegativeCo
 
   function update<K extends keyof TradingPlanDraft>(key: K, value: TradingPlanDraft[K]) {
     setDraft(current => ({ ...current, [key]: value }))
+  }
+
+  function reorderHoldings(event: DragEndEvent) {
+    const { active, over } = event
+    if (!over || active.id === over.id) return
+    setDraft(current => {
+      const from = current.holdings.findIndex(holding => holding.symbol === active.id)
+      const to = current.holdings.findIndex(holding => holding.symbol === over.id)
+      return from < 0 || to < 0 ? current : { ...current, holdings: arrayMove(current.holdings, from, to) }
+    })
+  }
+
+  function resetHoldingOrder() {
+    setDraft(current => {
+      const holdings = [...current.holdings].sort((left, right) => left.symbol.localeCompare(right.symbol))
+      return holdings.every((holding, index) => holding === current.holdings[index]) ? current : { ...current, holdings }
+    })
+    setFeedback('已按股票代码升序重置持仓顺序')
   }
 
   return <form id="trading-plan-form" className="space-y-3"
@@ -300,10 +426,13 @@ function PlanEditor({ initial, autoSaveEnabled, onDirty, onPending, onNegativeCo
         </div>
       </Section>
       <Section title={`持仓标的 · ${draft.holdings.length} 只`} action={<>
-        <button type="button" className={`${buttonClass} h-7 border-accent/40 text-accent`} disabled={pending || initial.date !== today() || symbols.length === 0} title="同步当天最新行情和5/10/20日线选项，并将止损线更新为5日均线价格；更新后可手动修改" onClick={() => sync.mutate()}>
+        <button type="button" className={`${buttonClass} h-7`} disabled={pending || draft.holdings.length < 2}
+          title="按股票代码升序恢复默认顺序" onClick={resetHoldingOrder}>
+          <RotateCcw aria-hidden="true" className="h-3.5 w-3.5" />重置排序
+        </button>
+        <button type="button" className={`${buttonClass} h-7 border-accent/40 text-accent`} disabled={pending || symbols.length === 0} title="不限操作时段，按所选计划日期的行情同步5/10/20日线选项，并将止损线更新为该日5日均线价格；更新后可手动修改" onClick={() => sync.mutate()}>
           <RefreshCw aria-hidden="true" className={`h-3.5 w-3.5 ${sync.isPending ? 'animate-spin' : ''}`} />{sync.isPending ? '同步中…' : '同步'}
         </button>
-        {initial.date !== today() && <span className="text-xs text-muted">仅当天可同步</span>}
         <div className="flex items-center gap-1.5 border-l border-border pl-2">
           <span className="text-xs text-muted">来源</span>
           <DatePicker ariaLabel="导入来源日期" value={importDate} max={previousDay(initial.date)} onChange={value => { setImportDate(value); importHoldings.reset(); setFeedback('') }} disabled={pending} buttonClassName="h-7" />
@@ -321,12 +450,14 @@ function PlanEditor({ initial, autoSaveEnabled, onDirty, onPending, onNegativeCo
         {importHoldings.isError && <p role="alert" className="mb-2 text-xs text-danger">导入失败：{importHoldings.error.message}。原有填写内容已保留，可重新选择日期或重试。</p>}
         {sync.isError && <p role="alert" className="mb-2 text-xs text-danger">同步失败：{sync.error.message}。原有填写内容已保留，可重试。</p>}
         {sync.isSuccess && <div role="status" aria-label="持仓同步结果" className="mb-2 space-y-1 text-xs">
-          <p className="text-accent">已更新 {sync.data.rows.filter(row => row.price !== null).length} 只股票当天价格，回填 {sync.data.rows.reduce((count, row) => count + [row.above_ma5, row.above_ma10, row.above_ma20].filter(value => value !== null).length, 0)} 项均线判断，{sync.data.rows.filter(row => row.ma5_price != null).length} 只止损线已更新为5日均线，可手动修改。{autoSaveEnabled ? '将自动保存。' : '请保存计划。'}</p>
+          <p className="text-accent">已读取 {sync.data.date} 行情：{sync.data.rows.filter(row => row.price !== null).length} 只股票有数据，回填 {sync.data.rows.reduce((count, row) => count + [row.above_ma5, row.above_ma10, row.above_ma20].filter(value => value !== null).length, 0)} 项均线判断，{sync.data.rows.filter(row => row.ma5_price != null).length} 只止损线已更新为该日5日均线，可手动修改。{autoSaveEnabled ? '将自动保存。' : '请保存计划。'}</p>
           {sync.data.rows.filter(row => row.issues.length > 0).map(row => <p key={row.symbol} className="text-red-700 dark:text-red-300">{draft.holdings.find(holding => holding.symbol === row.symbol)?.name ?? row.symbol}：{row.issues.join('；')}</p>)}
         </div>}
         {draft.holdings.length > 0 && <div aria-hidden="true" className={`hidden items-center gap-2 border-b border-border/60 pb-1.5 text-xs text-muted 2xl:grid ${holdingColumns}`}>
           <span>股票 / 代码</span><span>计划当日价</span><span>当前价格</span><span>在5天线上</span><span>在10天线上</span><span>在20天线上</span><span>持仓理由</span><span>明日计划</span><span>是否执行计划</span><span>止损线</span><span />
         </div>}
+        <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={reorderHoldings}>
+        <SortableContext items={draft.holdings.map(holding => holding.symbol)} strategy={verticalListSortingStrategy}>
         {draft.holdings.map(holding => {
           const holdingTextColor = holding.above_ma10 === false && holding.above_ma20 === false
             ? 'text-green-700 dark:text-green-300'
@@ -336,7 +467,9 @@ function PlanEditor({ initial, autoSaveEnabled, onDirty, onPending, onNegativeCo
           const priceClassName = holding.above_ma10 === false || holding.above_ma20 === false
             ? `font-bold ${holdingTextColor}`
             : 'font-medium text-foreground'
-          return <div key={holding.symbol} className={`grid min-w-0 items-center gap-2 border-b border-border/40 py-2 last:border-0 ${holdingColumns}`}>
+          return <SortableHolding key={holding.symbol} id={holding.symbol} disabled={editingLocked}>{handle => <>
+          <div className="flex min-w-0 items-center gap-1">
+          {handle}
           <button type="button" aria-label={`查看${holding.name} ${holding.symbol}详情`} title="打开股票详情" className="group min-w-0 rounded-btn text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent" onClick={() => {
             if (!openStockPreview({ symbol: holding.symbol, name: holding.name, navList: draft.holdings.map(({ symbol, name }) => ({ symbol, name })) })) {
               toast('股票详情面板暂不可用，请刷新页面重试', 'error')
@@ -345,6 +478,7 @@ function PlanEditor({ initial, autoSaveEnabled, onDirty, onPending, onNegativeCo
             <p className={`text-xs font-medium ${holdingTextColor} group-hover:underline`}>{holding.name}</p>
             <p className={`mt-0.5 font-mono text-[11px] ${holdingTextColor} group-hover:underline`}>{holding.symbol}</p>
           </button>
+          </div>
           <PlanDayPrice day={initial.date} latest={quoteBySymbol.get(holding.symbol)} historical={dayPriceBySymbol.get(holding.symbol)} loading={isHistorical ? dayPrices.isPending : quotes.isPending} error={isHistorical ? dayPrices.isError : quotes.isError} valueClassName={priceClassName} />
           <HoldingPrice quote={quoteBySymbol.get(holding.symbol)} loading={quotes.isPending} error={quotes.isError} valueClassName={priceClassName} />
           {([5, 10, 20] as const).map(days => {
@@ -355,11 +489,13 @@ function PlanEditor({ initial, autoSaveEnabled, onDirty, onPending, onNegativeCo
           <TextField hideLabel="2xl" label={`${holding.name} · 明日计划`} value={holding.tomorrow_plan} onChange={value => update('holdings', draft.holdings.map(h => h.symbol === holding.symbol ? { ...h, tomorrow_plan: value } : h))} placeholder="填写明日操作安排" />
           <YesNo hideLabel="2xl" label={`${holding.name} · 是否执行计划`} displayLabel="是否执行计划" value={holding.plan_followed} onChange={value => update('holdings', draft.holdings.map(h => h.symbol === holding.symbol ? { ...h, plan_followed: value } : h))} />
           <StopLossField name={holding.name} value={holding.stop_loss} onChange={value => update('holdings', draft.holdings.map(h => h.symbol === holding.symbol ? { ...h, stop_loss: value } : h))} />
-          <button type="button" aria-label={`移除${holding.name}`} className="h-7 w-7 rounded-btn text-muted hover:bg-danger/10 hover:text-danger focus-visible:ring-2 focus-visible:ring-accent" onClick={() => { update('holdings', draft.holdings.filter(h => h.symbol !== holding.symbol)); setFeedback(`已移除${holding.name}`) }}>
+          <button type="button" aria-label={`移除${holding.name}`} disabled={editingLocked} className="h-7 w-7 rounded-btn text-muted hover:bg-danger/10 hover:text-danger focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-40" onClick={() => { update('holdings', draft.holdings.filter(h => h.symbol !== holding.symbol)); setFeedback(`已移除${holding.name}`) }}>
             <Trash2 aria-hidden="true" className="mx-auto h-4 w-4" />
           </button>
-        </div>
+        </>}</SortableHolding>
         })}
+        </SortableContext>
+        </DndContext>
         {isHistorical && dayPrices.isError && symbols.length > 0 && <p role="alert" className="mt-1 text-xs text-danger">计划当日价格加载失败。<button type="button" className="ml-2 underline" onClick={() => void dayPrices.refetch()}>重试当日价格</button></p>}
         {quotes.isError && symbols.length > 0 && <p role="alert" className="mt-1 text-xs text-danger">行情加载失败{quotes.data ? '，已保留最近有效价格' : '，可继续填写计划'}。<button type="button" className="ml-2 underline" onClick={() => void quotes.refetch()}>重试行情</button></p>}
         <p role="status" className={feedback ? 'mt-1 text-xs text-accent' : draft.holdings.length === 0 ? 'py-3 text-center text-xs text-muted' : 'sr-only'}>{feedback || (draft.holdings.length === 0 ? '尚未添加持仓标的。' : '逐只填写均线状态、持仓理由、明日计划、执行情况与止损线。')}</p>
@@ -369,17 +505,14 @@ function PlanEditor({ initial, autoSaveEnabled, onDirty, onPending, onNegativeCo
         <span className="rounded bg-accent/10 px-2 py-1 text-accent">综合评分 <strong className="ml-1 font-mono text-sm">{overall ? `${overall} / 10` : '待完成'}</strong></span>
       </div>}>
         <div aria-hidden="true" className={`hidden items-center gap-2 pb-1 text-xs text-muted lg:grid ${reviewColumns}`}>
-          <span>自查项目</span><span>持股理由</span><span>什么时候无条件止损</span><span>评分 · 1–10</span>
+          <span>自查项目</span><span>偏差原因</span><span>什么时候无条件止损</span><span>评分 · 1–10</span>
         </div>
-        <ReviewRow title="1. 是否按照计划执行" value={draft.execution_review} onChange={v => update('execution_review', v)} />
+        <ReviewRow title="1. 是否按照计划执行" value={draft.execution_review} onChange={v => update('execution_review', v)} deviation />
         <ReviewRow title="2. 是否持有非5天线上个股" value={draft.ma5_review} onChange={v => update('ma5_review', v)} details dangerValue />
         <ReviewRow title="3. 是否持有非20天线上个股" value={draft.ma20_review} onChange={v => update('ma20_review', v)} details dangerValue />
       </Section>
       <Section title="自评与总结">
-        <label className="block">
-          <span className="sr-only">自评与总结</span>
-          <textarea aria-label="自评与总结" maxLength={5000} rows={4} value={draft.self_assessment} onChange={event => update('self_assessment', event.target.value)} className={`${inputClass} resize-y leading-5`} placeholder="记录当日交易复盘、执行得失与改进方向" />
-        </label>
+        <RichTextEditor value={draft.self_assessment} onChange={value => update('self_assessment', value)} />
       </Section>
       <Section title="明日交易计划">
         <div className="grid gap-3 sm:grid-cols-2">
