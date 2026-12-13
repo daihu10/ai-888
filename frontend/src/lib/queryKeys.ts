@@ -12,7 +12,7 @@ export const DAILY_DATA_QUERY_PREFIXES = new Set([
   'screener-cached', 'screener-kline-batch', 'market-snapshot', 'overview-market',
   'index-quotes', 'index-daily', 'watchlist-enriched', 'kline-batch', 'kline', 'kline-latest', 'stock-levels',
   'regime-history', 'regime-latest', 'regime-states', 'regime-coverage', 'regime-phases', 'regime-mainline',
-  'trading-plan-prices', 'trading-plan-quotes',
+  'trading-plan-prices', 'trading-plan-quotes', 'sector-heatmap',
 ])
 
 /** 分钟落盘补拉后的体检与直接消费查询, 不影响日K/财务或独立的指数分钟数据。 */
@@ -24,7 +24,7 @@ export const MINUTE_DATA_QUERY_PREFIXES = new Set([
 export const EXT_DATA_QUERY_PREFIXES = new Set([
   'ext-data', 'ext-data-rows', 'ext-data-schema-all', 'ext-schema-all', 'ext-series',
   'watchlist-enriched', 'screener-cached', 'dimension-members', 'dimension-intraday',
-  'table-schema', 'custom-signals-options',
+  'table-schema', 'custom-signals-options', 'sector-heatmap',
 ])
 
 export const QK = {
@@ -184,6 +184,7 @@ export const QK = {
 
   // 概念涨幅轮动矩阵
   rpsRotation:          (days: number) => ['rps-rotation', days] as const,
+  sectorHeatmap:        (days: number, end?: string) => ['sector-heatmap', days, end ?? ''] as const,
 
   // 市场环境(Regime) — 日级离线计算, 不进 SSE 刷新
   // 历史查询键 = 实际请求三元组 (影响结果的参数全部进键): 'all' 在 coverage

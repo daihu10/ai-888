@@ -424,16 +424,14 @@ it('cancels queued autosaves when disabled and retains failed drafts without ret
   expect(mockApi.saveTradingPlan).toHaveBeenLastCalledWith('2026-11-19', expect.objectContaining({ market_sentiment: '强势' }))
 })
 
-it('colors holding names and symbols by the 10-day and 20-day line status', async () => {
+it('colors holding names and symbols by the 5-day line status', async () => {
   const cases = [
-    { symbol: '000001.SZ', name: '双线下方', above_ma10: false, above_ma20: false, color: 'text-green-700' },
-    { symbol: '000002.SZ', name: '仅20日线下方', above_ma10: true, above_ma20: false, color: 'text-red-700' },
-    { symbol: '000003.SZ', name: '仅10日线下方', above_ma10: false, above_ma20: true, color: 'text-yellow-700' },
-    { symbol: '000004.SZ', name: '双线之上', above_ma10: true, above_ma20: true, color: 'text-foreground' },
-    { symbol: '000005.SZ', name: '均线未选择', above_ma10: null, above_ma20: null, color: 'text-foreground' },
+    { symbol: '000001.SZ', name: '在5日线上', above_ma5: true, above_ma10: false, above_ma20: false, color: 'text-red-700' },
+    { symbol: '000002.SZ', name: '在5日线下', above_ma5: false, above_ma10: true, above_ma20: true, color: 'text-green-700' },
+    { symbol: '000003.SZ', name: '5日线未选择', above_ma5: null, above_ma10: false, above_ma20: false, color: 'text-foreground' },
   ]
   mockApi.tradingPlan.mockResolvedValueOnce({ ...empty(), holdings: cases.map(({ color: _color, ...holding }) => ({
-    ...holding, above_ma5: null, reason: '', stop_loss: '',
+    ...holding, reason: '', stop_loss: '',
   })) })
   await render()
 
@@ -446,20 +444,26 @@ it('colors holding names and symbols by the 10-day and 20-day line status', asyn
   }
 })
 
-it('highlights both plan and current prices for holdings below a moving average', async () => {
+it('updates both price colors when the 5-day line selection changes', async () => {
   mockApi.tradingPlan.mockResolvedValueOnce({ ...empty(), holdings: [{
-    symbol: '600000.SH', name: '浦发银行', above_ma5: false, above_ma10: false, above_ma20: false, reason: '', stop_loss: '',
+    symbol: '600000.SH', name: '浦发银行', above_ma5: null, above_ma10: true, above_ma20: false, reason: '', stop_loss: '',
   }] })
   mockApi.tradingPlanQuotes.mockResolvedValueOnce({ rows: [{
     symbol: '600000.SH', price: 8.23, quote_freshness: { state: 'live', data_date: '2026-11-19', message: '实时行情' },
   }] })
   await render()
 
-  for (const label of ['计划当日价', '当前价格']) {
-    const price = container.querySelector(`[aria-label="${label}"] p.font-mono`)!
-    expect(price.className).toContain('font-bold')
-    expect(price.className).toContain('text-green-700')
-  }
+  const prices = ['计划当日价', '当前价格'].map(label =>
+    container.querySelector(`[aria-label="${label}"] p.font-mono`)!,
+  )
+  const [yes, no] = container.querySelectorAll<HTMLInputElement>('fieldset[aria-label="浦发银行是否在5天线上"] input')
+  for (const price of prices) expect(price.classList).toContain('text-foreground')
+
+  await click(yes)
+  for (const price of prices) expect(price.classList).toContain('text-red-700')
+
+  await click(no)
+  for (const price of prices) expect(price.classList).toContain('text-green-700')
 })
 
 it('switches to yesterday with unsaved confirmation, disables yesterday when selected, and handles year boundaries', async () => {

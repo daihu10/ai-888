@@ -21,6 +21,7 @@ import { toNavItems, type NavItem } from '@/lib/listNav'
 import { RpsRotationDialog } from '@/components/RpsRotationDialog'
 import { api, type MarketSnapshotRow } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
+import { invalidateExtDataQueries } from '@/lib/ext-data-cache'
 import { storage } from '@/lib/storage'
 import { fmtBigNum, fmtPct, priceColorClass } from '@/lib/format'
 import { cn } from '@/lib/cn'
@@ -289,10 +290,7 @@ export function ConceptAnalysis() {
   const queryClient = useQueryClient()
   const fetchMutation = useMutation({
     mutationFn: () => api.extDataPullRun(PRESET_CONCEPT_ID),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: QK.extData })
-      queryClient.invalidateQueries({ queryKey: QK.extDataRows(PRESET_CONCEPT_ID, undefined, PAGE_LIMIT) })
-    },
+    onSuccess: () => invalidateExtDataQueries(queryClient),
   })
   // 是否处于「内置概念预设存在但无数据」状态 → 显示获取按钮
   const needsConceptFetch =

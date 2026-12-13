@@ -577,6 +577,21 @@ export interface RpsRotationData {
   concept_count: number
 }
 
+export type SectorHeatmapBand = 'breakout' | 'active' | 'decline'
+
+export interface SectorHeatmapMove {
+  name: string
+  change_pct: number
+  band: SectorHeatmapBand
+}
+
+export interface SectorHeatmapData {
+  status: 'ready' | 'no_concepts' | 'no_quotes'
+  earliest_date: string | null
+  latest_date: string | null
+  days: { date: string; priced_count: number; sectors: SectorHeatmapMove[] }[]
+}
+
 // ===== 市场环境(Regime) =====
 export type RegimeState = 'strong' | 'lean_strong' | 'range' | 'lean_weak' | 'weak'
 
@@ -3792,6 +3807,11 @@ export const api = {
   // 概念涨幅轮动矩阵: 每列(日期)各自把所有概念按当天涨幅从高到低排序
   rpsRotation: (days: number, kind?: 'concept' | 'industry', level?: number) =>
     request<RpsRotationData>(`/api/rps/rotation?days=${days}${kind ? `&kind=${kind}` : ''}${level ? `&level=${level}` : ''}`),
+  sectorHeatmap: (days: number, end?: string) => {
+    const params = new URLSearchParams({ days: String(days) })
+    if (end) params.set('end', end)
+    return request<SectorHeatmapData>(`/api/sector-heatmap?${params}`, { quiet: true })
+  },
 
   // 市场环境(Regime)
   regimeHistory: (start?: string, end?: string, limit?: number) => {

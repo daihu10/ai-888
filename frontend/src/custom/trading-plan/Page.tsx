@@ -79,7 +79,7 @@ function PriceCell({ label, price, status, date, title, valueClassName }: { labe
     <span className="text-xs text-secondary 2xl:hidden">{label}</span>
     <div>
       <div className="flex flex-wrap items-center gap-x-1.5">
-        <p className={`font-mono text-sm tabular-nums text-foreground ${valueClassName ?? ''}`}>{fmtAssetPrice(price, 'stock')}</p>
+        <p className={`font-mono text-sm tabular-nums ${valueClassName ?? 'text-foreground'}`}>{fmtAssetPrice(price, 'stock')}</p>
         <span className="whitespace-nowrap text-[11px] text-muted">{status}</span>
       </div>
       {date && <p className="mt-0.5 whitespace-nowrap text-[11px] text-muted">{date}</p>}
@@ -459,14 +459,10 @@ function PlanEditor({ initial, autoSaveEnabled, onDirty, onPending, onNegativeCo
         <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={reorderHoldings}>
         <SortableContext items={draft.holdings.map(holding => holding.symbol)} strategy={verticalListSortingStrategy}>
         {draft.holdings.map(holding => {
-          const holdingTextColor = holding.above_ma10 === false && holding.above_ma20 === false
-            ? 'text-green-700 dark:text-green-300'
-            : holding.above_ma20 === false ? 'text-red-700 dark:text-red-300'
-              : holding.above_ma10 === false ? 'text-yellow-700 dark:text-yellow-300'
-                : 'text-foreground'
-          const priceClassName = holding.above_ma10 === false || holding.above_ma20 === false
-            ? `font-bold ${holdingTextColor}`
-            : 'font-medium text-foreground'
+          const holdingTextColor = holding.above_ma5 === true ? 'text-red-700 dark:text-red-300'
+            : holding.above_ma5 === false ? 'text-green-700 dark:text-green-300'
+              : 'text-foreground'
+          const priceClassName = `${holding.above_ma5 == null ? 'font-medium' : 'font-bold'} ${holdingTextColor}`
           return <SortableHolding key={holding.symbol} id={holding.symbol} disabled={editingLocked}>{handle => <>
           <div className="flex min-w-0 items-center gap-1">
           {handle}
